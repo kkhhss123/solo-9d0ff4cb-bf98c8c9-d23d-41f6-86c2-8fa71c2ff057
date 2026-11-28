@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block title %}增量备份标记 · RAID 扩容演练{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('index') }}">← 返回总览</a></p>
+
+<section class="panel">
+  <h2>🗂 增量备份：按标记查询变化的块</h2>
+  <p class="hint">
+    把上一轮保存的标记填进来，查询自那以后<strong>成功写入</strong>或<strong>新开放</strong>的逻辑块；
+    每块只列一次。首次查询（标记留空）返回当前全部可读块。查询只读变更流水，不扫盘块。
+    返回的“本轮新标记”与这份清单取自同一时点，请保存它供下次使用。
+  </p>
+
+  <form class="row" method="get" action="{{ url_for('backup_page') }}">
+    <label class="grow">上次保存的标记（留空 = 首次查询）
+      <input type="text" name="marker" value="{{ marker }}"
+             placeholder="v1:xxxxxxxxxxxx:123">
+    </label>
+    <input type="hidden" name="query" value="1">
+    <button type="submit">查询变化块</button>
+  </form>
+
+  {% if error %}
+    <div class="flash badflash">❌ {{ error }}</div>
+  {% endif %}
+
+  {% if result %}
+  <section class="cards">
+    <div class="card">
+      <div class="card-k">{% if result.first_query %}首次查询{% else %}自标记以来{% endif %}</div>
+      <div class="card-v">{{ result.block_count }} 个块</div>
+      <div class="card-h">流水快照序号 {{ result.snapshot_seq }}</div>
+    </div>
+    <div class="card ok">
+      <div class="card-k">本轮新标记（与清单同一时点）</div>
+      <div class="card-v mono small" style="word-break:break-all">{{ result.marker }}</div>
+      <div class="card-h">下次查询用它，即可拿到此后新增的变化（本轮已包含的不会重复列出）</div>
+    </div>
+  </section>
+
+  {% if result.blocks %}
+  <h3>{% if result.first_query %}全部可读块{% else %}变化块{% endif %}（点击读块）</h3>
+  <div class="blocks">
+    {% for b in result.blocks %}
+      <a class="blk" href="{{ url_for('block_detail', n=b) }}" title="查看块 {{ b }}">
+        <b>{{ b }}</b>
+        <span>{% if result.first_query %}可读{% elif b >= 12 %}新开放{% else %}已写入{% endif %}</span>
+      </a>
+    {% endfor %}
+  </div>
+
+  {% if not result.first_query %}
+  <h3>变化明细</h3>
+  <table class="tbl">
+    <thead><tr><th>逻辑块</th><th>原因</th><th>流水序号</th><th>记录时间</th><th>写入字节 / SHA-256</th><th></th></tr></thead>
+    <tbody>
+    {% for c in result.changes %}
+      <tr>
+        <td class="mono"><b>{{ c.block }}</b></td>
+        <td>{% if c.kind == 'open' %}新块开放{% else %}成功写入{% endif %}</td>
+        <td class="mono">{{ c.seq }}</td>
+        <td class="mono small">{{ c.ts }}</td>
+        <td class="mono small">
+          {% if c.sha256 %}{{ c.bytes }}B · {{ c.sha256[:16] }}…{% else %}—{% endif %}
+        </td>
+        <td><a class="btn ghost" href="{{ url_for('block_detail', n=c.block) }}">读块</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% else %}
+  <div class="flash">本次查询没有新的变化块；请保存上面的“本轮新标记”供下次使用。</div>
+  {% endif %}
+  {% if result.first_query %}
+  <p class="hint">首次查询列出全部可读块，不表示它们刚被写入；之后用本轮新标记查询，才只列自此刻起的成功写入/新开放。</p>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

@@ -22,6 +22,9 @@ body {
 .topbar { background: linear-gradient(120deg, #1e3a8a, #0f172a); color: #fff; padding: 18px 0; }
 .topbar h1 { margin: 0; font-size: 22px; }
 .topbar .sub { font-size: 13px; font-weight: 400; opacity: .78; margin-left: 10px; }
+.subnav { margin-top: 8px; }
+.subnav a { color: #bfdbfe; font-size: 13px; text-decoration: none; }
+.subnav a:hover { text-decoration: underline; }
 .foot { color: var(--muted); font-size: 12.5px; padding: 26px 18px 40px; }
 
 .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 20px 0; }

@@ -707,6 +707,312 @@ def scenario_crash_after_commit(base: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 场景 5：增量备份标记 / 变化清单
+# ---------------------------------------------------------------------------
+
+def backup_query(srv: Server, marker: Optional[str] = None):
+    path = "/api/backup/changes"
+    if marker is not None:
+        path += "?" + urllib.parse.urlencode({"marker": marker})
+    return srv.request("GET", path)
+
+
+def scenario_incremental_backup(base: Path) -> None:
+    print("\n=== 场景5：增量备份标记/变化清单（交错写入、扩容、开放、重启） ===")
+    data_root = base / "data5"
+    srv = Server(data_root, delay_ms=250, tag="s5")
+    try:
+        srv.wait_up()
+
+        # --- 首次查询：全部可读块 + 同时点标记 ---
+        st, q0 = backup_query(srv)
+        check("首次查询返回 200 且标记格式正确",
+              st == 200 and q0.get("first_query") is True
+              and str(q0.get("marker", "")).startswith("v1:"),
+              str(q0)[:160])
+        check("首次查询列出全部可读块 0..11（新块未开放）",
+              q0.get("blocks") == list(range(12)),
+              str(q0.get("blocks")))
+        m0 = q0["marker"]
+
+        # --- 写回原值也记；每块只列一次 ---
+        for payload in ("alpha", "alpha", "beta"):
+            b = 0 if payload == "alpha" else 3
+            st, _ = srv.request("POST", f"/api/blocks/{b}/write",
+                                 {"data": payload})
+            check(f"增量场景写入块 {b}", st == 200)
+        st, q1 = backup_query(srv, m0)
+        check("自标记以来的成功写入按块去重列出 [0,3]",
+              st == 200 and q1.get("blocks") == [0, 3],
+              f"blocks={q1.get('blocks')}")
+        check("写回原值也出现在变化清单（块0改两次、清单仍只列一次）",
+              [(c["block"], c["seq"]) for c in q1.get("changes", [])]
+              == [(0, 1), (3, 3)],
+              str(q1.get("changes"))[:200])
+        check("查询返回的 changes 每块首次出现一条",
+              [c["block"] for c in q1.get("changes", [])] == [0, 3])
+        m1 = q1["marker"]
+
+        st, q1b = backup_query(srv, m1)
+        check("用本轮新标记立刻再查，没有新变化",
+              st == 200 and q1b.get("blocks") == [] and q1b["marker"] == m1)
+
+        # 纯读取不产生变化记录
+        srv.request("GET", "/api/blocks/5")
+        srv.request("GET", "/api/blocks/6")
+        st, q1c = backup_query(srv, m1)
+        check("纯读取不进入变化清单", q1c.get("blocks") == [])
+
+        # 旧标记仍可重复使用（历史流水保留）
+        st, q1d = backup_query(srv, m0)
+        check("旧标记可重复查询，结果一致", q1d.get("blocks") == [0, 3])
+
+        # --- 扩容搬块不记 ---
+        m2 = q1c["marker"]
+        st, rep = srv.request("POST", "/api/migrate/step", {"group": "A"})
+        check("增量场景 A 组迁移完成", st == 200 and rep.get("switched"))
+        st, q2 = backup_query(srv, m2)
+        check("A 组扩容搬 6 块后变化清单为空（搬块不记）",
+              q2.get("blocks") == [],
+              f"blocks={q2.get('blocks')}")
+        m3 = q2["marker"]
+
+        # --- 交错：B 组迁移进行中写入 ---
+        result: Dict[str, Any] = {}
+
+        def run_step_b():
+            try:
+                result["resp"] = srv.request(
+                    "POST", "/api/migrate/step", {"group": "B"}, timeout=30)
+            except Exception as e:  # noqa: BLE001
+                result["exc"] = e
+
+        th = threading.Thread(target=run_step_b)
+        th.start()
+        srv.wait_status(
+            lambda x: x["groups"][1]["state"] == "copying"
+            and x["groups"][1]["copied_count"] >= 1)
+        st, _ = srv.request("POST", "/api/blocks/7/write",
+                            {"data": "mid-migration-B7"})
+        check("B 组迁移中写入块 7 成功", st == 200)
+        th.join(timeout=25)
+        check("增量场景 B 组迁移线程正常结束",
+              not th.is_alive() and "exc" not in result,
+              repr(result.get("exc", "")))
+        st, rep = result.get("resp", (None, {}))
+        check("B 组迁移完成并切换", st == 200 and rep.get("switched") is True)
+
+        st, q3 = backup_query(srv, m3)
+        changed = set(q3.get("blocks", []))
+        check("交错清单含迁移中写入的块 7 和新开放的 12..17",
+              {7, 12, 13, 14, 15, 16, 17} <= changed,
+              f"changed={sorted(changed)}")
+        check("清单不含仅因扩容搬块的 6,8,9,10,11",
+              not ({6, 8, 9, 10, 11} & changed),
+              f"changed={sorted(changed)}")
+        open_entries = [c for c in q3.get("changes", [])
+                        if c.get("kind") == "open"]
+        check("6 个新块各列一次且共用同一条 open 流水序号",
+              sorted(c["block"] for c in open_entries)
+              == [12, 13, 14, 15, 16, 17]
+              and len({c["seq"] for c in open_entries}) == 1,
+              str(open_entries)[:240])
+        m4 = q3["marker"]
+
+        # --- 重启后旧标记仍可查到已确认写入 ---
+        st, _ = srv.request("POST", "/api/blocks/10/write",
+                            {"data": "before-restart-10"})
+        check("重启前写入块 10 已确认", st == 200)
+        srv.stop()
+        srv = Server(data_root, delay_ms=0, tag="s5r")
+        srv.wait_up()
+        st, q4 = backup_query(srv, m4)
+        check("重启后用旧标记仍查到已确认写入块 10",
+              st == 200 and q4.get("blocks") == [10],
+              f"blocks={q4.get('blocks')}")
+        m5 = q4["marker"]
+        st, q4b = backup_query(srv, m5)
+        check("重启后本轮标记再查为空，且标记保持不变",
+              q4b.get("blocks") == [] and q4b["marker"] == m5)
+
+        st, _ = srv.request("POST", "/api/blocks/11/write",
+                            {"data": "after-restart-11"})
+        st, q5 = backup_query(srv, m5)
+        check("重启后新写入用重启前的标记仍能查到",
+              q5.get("blocks") == [11], f"blocks={q5.get('blocks')}")
+
+        # 重启后首次查询列出 18 个可读块
+        st, q6 = backup_query(srv)
+        check("开放+重启后首次查询列出全部 18 个可读块",
+              q6.get("blocks") == list(range(18)),
+              f"count={q6.get('block_count')}")
+
+        # --- 非法标记 ---
+        for bad in ("garbage", "v1:zzzzzzzzzzzz:1", "v1:000000000000:1",
+                    f"v1:{m0.split(':')[1]}:999999"):
+            st, resp = backup_query(srv, bad)
+            check(f"非法/越界标记被拒 400：{bad[:22]}", st == 400,
+                  str(resp)[:140])
+
+        # --- 网页查询页 ---
+        try:
+            qs = urllib.parse.urlencode({"marker": m5, "query": "1"})
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{srv.port}/backup?{qs}",
+                    timeout=10) as r:
+                html = r.read().decode()
+            check("增量备份网页 GET /backup 渲染 200 且含变化块 11",
+                  r.status == 200 and "增量备份" in html and ">11<" in html)
+        except Exception as e:  # noqa: BLE001
+            check("增量备份网页渲染", False, repr(e))
+
+        srv.stop()
+    finally:
+        srv.stop()
+
+
+def scenario_backup_no_disk_scan() -> None:
+    print("\n=== 场景6：增量查询不读盘块（进程内插桩核对） ===")
+    import tempfile as _tempfile
+
+    from app.storage import RaidStore
+
+    root = Path(_tempfile.mkdtemp(prefix="raid-journal-"))
+    store = RaidStore(root, migrate_delay=0)
+    calls = {"n": 0}
+    original = store._read_block_file
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    store._read_block_file = counting  # type: ignore[method-assign]
+    try:
+        q0 = store.backup_changes()
+        store.write_block(2, b"journal-x")
+        store.write_block(2, b"journal-x")
+        calls["n"] = 0
+        q1 = store.backup_changes(q0["marker"])
+        check("查询变化清单不触发任何盘块读取",
+              calls["n"] == 0 and q1["blocks"] == [2],
+              f"read_calls={calls['n']} blocks={q1['blocks']}")
+        calls["n"] = 0
+        q2 = store.backup_changes(q1["marker"])
+        check("空结果查询同样不读盘块",
+              calls["n"] == 0 and q2["blocks"] == [],
+              f"read_calls={calls['n']}")
+
+        # 进程内直接验证流水文件已持久化且可重放
+        store2 = RaidStore(root, migrate_delay=0)
+        q3 = store2.backup_changes(q0["marker"])
+        check("重新实例化（模拟重启）后旧标记重放一致",
+              q3["blocks"] == [2] and q3["marker"] == q1["marker"],
+              f"blocks={q3['blocks']}")
+
+        # 断电把流水尾行写成半行：重启后应丢弃半行，后续追加仍可解析
+        jpath = root / "state" / "change_journal.jsonl"
+        with open(jpath, "ab") as f:
+            f.write(b'{"seq":999,"kind":"write","block":9')
+        store3 = RaidStore(root, migrate_delay=0)
+        check("半行尾记录被丢弃，不污染后续读取",
+              store3.backup_changes(q0["marker"])["blocks"] == [2])
+        m_torn = store3.backup_changes()["marker"]
+        store3.write_block(4, b"after-torn-tail")
+        store4 = RaidStore(root, migrate_delay=0)
+        q4 = store4.backup_changes(m_torn)
+        check("半行之后的新记录可正常持久化并重放",
+              q4["blocks"] == [4], f"blocks={q4['blocks']}")
+
+        # 崩溃窗口：开放状态已落盘、open 流水还没写，重启应补记
+        root2 = Path(_tempfile.mkdtemp(prefix="raid-journal-open-"))
+        s_open = RaidStore(root2, migrate_delay=0)
+        before = s_open.backup_changes()
+        s_open._provision_zero_blocks()
+        with s_open._state_lock:
+            s_open.state["new_blocks_unlocked"] = True
+            s_open.state["phase"] = "completed"
+            s_open._save_state()
+        # 不重启直接查：可读集合取自流水快照（尚无 open 事件），与标记同一时点
+        q_mid = s_open.backup_changes()
+        check("可读集合与快照一致：open 流水未写时不提前列出 12..17",
+              q_mid["blocks"] == list(range(12))
+              and q_mid["readable_blocks"] == list(range(12)),
+              f"blocks={q_mid['blocks']}")
+        s_open2 = RaidStore(root2, migrate_delay=0)
+        q_open = s_open2.backup_changes(before["marker"])
+        check("重启补记“新块已开放但 open 流水缺失”的窗口",
+              q_open["blocks"] == list(range(12, 18))
+              and {c["kind"] for c in q_open["changes"]} == {"open"},
+              f"blocks={q_open['blocks']}")
+    finally:
+        store._read_block_file = original  # type: ignore[method-assign]
+
+
+# ---------------------------------------------------------------------------
+# 场景7：写入与查询交错时，标记推进不丢任何一次成功写入
+# ---------------------------------------------------------------------------
+
+def scenario_backup_interleaved(base: Path) -> None:
+    print("\n=== 场景7：写入与备份查询高频交错，标记链不丢块 ===")
+    data_root = base / "data7"
+    srv = Server(data_root, delay_ms=0, tag="s7")
+    try:
+        srv.wait_up()
+        st, q = backup_query(srv)
+        marker = q["marker"]
+        written: set[int] = set()
+        seen: set[int] = set()
+        stop = threading.Event()
+        errors: list[str] = []
+        write_count = [0]
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                b = i % 12
+                st, resp = srv.request(
+                    "POST", f"/api/blocks/{b}/write",
+                    {"data": f"interleave-{i}-{b}"}, timeout=10)
+                if st != 200:
+                    errors.append(f"write block {b} -> {st}")
+                    return
+                written.add(b)
+                write_count[0] += 1
+                i += 1
+
+        th = threading.Thread(target=writer)
+        th.start()
+        queries = 0
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            st, q = backup_query(srv, marker)
+            if st != 200:
+                errors.append(f"query -> {st}")
+                break
+            seen.update(q["blocks"])
+            marker = q["marker"]
+            queries += 1
+        stop.set()
+        th.join(timeout=15)
+        st, q = backup_query(srv, marker)
+        seen.update(q["blocks"])
+        marker = q["marker"]
+
+        check("交错期间写入/查询均无错误", not errors, "；".join(errors[:3]))
+        check("交错期间完成了多次写入与查询",
+              write_count[0] >= 10 and queries >= 3,
+              f"writes={write_count[0]} queries={queries}")
+        check("所有成功写入的块都在某个标记区间内出现在清单中",
+              written <= seen, f"missing={sorted(written - seen)}")
+        st, q_empty = backup_query(srv, marker)
+        check("终态清单已清空、链式标记可继续使用",
+              q_empty["blocks"] == [] and q_empty["marker"] == marker)
+        srv.stop()
+    finally:
+        srv.stop()
+
+
+# ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 
@@ -728,6 +1034,9 @@ def main() -> int:
     scenario_crash_after_parity(base)
     scenario_crash_after_commit(base)
     scenario_sigkill(base)
+    scenario_incremental_backup(base)
+    scenario_backup_interleaved(base)
+    scenario_backup_no_disk_scan()
 
     print("\n" + "=" * 64)
     print(f"结果：{PASS_COUNT} 通过，{FAIL_COUNT} 失败")

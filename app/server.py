@@ -19,12 +19,12 @@ from flask import (Flask, jsonify, redirect, render_template, request,
 if __package__ in (None, ""):  # 兼容直接 `python app/server.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from app.storage import (BLOCK_SIZE, TOTAL_BLOCKS, RaidError, RaidStore,
-                             InvalidBlock, BlockLocked, MigrationBusy,
-                             PayloadTooLarge)
+                             InvalidBlock, InvalidMarker, BlockLocked,
+                             MigrationBusy, PayloadTooLarge)
 else:
     from .storage import (BLOCK_SIZE, TOTAL_BLOCKS, RaidError, RaidStore,
-                          InvalidBlock, BlockLocked, MigrationBusy,
-                          PayloadTooLarge)
+                          InvalidBlock, InvalidMarker, BlockLocked,
+                          MigrationBusy, PayloadTooLarge)
 
 
 def create_app(data_root: str | os.PathLike | None = None) -> Flask:
@@ -51,6 +51,12 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
         if request.path.startswith("/api/"):
             return _error_payload(e, 404)
         return render_template("error.html", message=str(e), code=404), 404
+
+    @app.errorhandler(InvalidMarker)
+    def _h_invalid_marker(e):  # noqa: ANN001
+        if request.path.startswith("/api/"):
+            return _error_payload(e, 400)
+        return render_template("error.html", message=str(e), code=400), 400
 
     @app.errorhandler(BlockLocked)
     def _h_locked(e):  # noqa: ANN001
@@ -128,6 +134,23 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
         return render_template("block.html", n=n, loc=loc, text=text,
                                hex_view=hex_view, parity=parity,
                                locked_new=locked_new,
+                               block_size=BLOCK_SIZE)
+
+    @app.get("/backup")
+    def backup_page():
+        """增量备份查询页：值班员粘贴上次保存的标记，拿到变化块清单。"""
+        marker = request.args.get("marker") or ""
+        result = None
+        error = None
+        if request.args.get("query") == "1" or marker:
+            try:
+                result = store.backup_changes(marker)
+            except RaidError as e:  # 标记非法/不属于本阵列
+                error = str(e)
+        return render_template("backup.html", marker=marker,
+                               result=result, error=error,
+                               status=store.status(),
+                               total_blocks=TOTAL_BLOCKS,
                                block_size=BLOCK_SIZE)
 
     @app.post("/web/blocks/write")
@@ -240,6 +263,15 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
             payload = request.get_data()
         result = store.write_block(n, payload)
         return jsonify({"ok": True, "block": n, **result})
+
+    @app.get("/api/backup/changes")
+    def api_backup_changes():
+        """增量备份：?marker=... 取此后变化的块；不带 marker 首次查询全部可读块。
+
+        返回中的 marker 是本清单同一时点的新标记，供下一轮使用。
+        """
+        marker = request.args.get("marker")
+        return jsonify(store.backup_changes(marker))
 
     @app.post("/api/migrate/step")
     def api_migrate_step():

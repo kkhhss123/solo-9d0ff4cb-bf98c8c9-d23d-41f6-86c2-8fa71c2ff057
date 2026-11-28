@@ -5,6 +5,11 @@
 切换不丢已确认写入，切完回收本组旧块；支持在新条带写齐前“断电”，重启后读回
 已确认写入并从检查点续迁；全部迁完才开放 6 个全零新块；网页可直接核对盘上校验块。
 
+同时提供**增量备份标记**：值班员在网页填上次保存的标记，就能拿到此后
+“成功写入”或“新开放”的逻辑块号（每块只列一次、可点开读块）；首次查询给出全部
+可读块；清单与本轮新标记取自同一时点；扩容搬块不计入，6 个新块只在开放时列一次；
+查询只读变更流水、不扫盘块，重启后旧标记仍可查到已确认写入。
+
 ---
 
 ## 1. 几何模型（为什么是 12 → 18、新增 6 块）
@@ -42,18 +47,18 @@
 ```
 .
 ├── app/
-│   ├── storage.py          # 核心引擎：几何/读写/XOR/迁移状态机/崩溃恢复/核对
+│   ├── storage.py          # 核心引擎：几何/读写/XOR/迁移状态机/崩溃恢复/核对/增量流水
 │   ├── server.py           # Flask：HTML 页面 + JSON API + 表单路由 + 断电钩子
-│   ├── templates/          # 总览页、块详情页、错误页
+│   ├── templates/          # 总览页、块详情页、增量备份页、错误页
 │   └── static/style.css
-├── selftest.py             # 交付自测（真实子进程 + HTTP + 杀进程/重启，107 项断言）
+├── selftest.py             # 交付自测（真实子进程 + HTTP + 杀进程/重启，147 项断言）
 ├── vm_load.py              # 可选：模拟虚拟机持续读写，观察在线迁移与断电重启
 ├── requirements.txt
 ├── Dockerfile
 ├── docker-compose.yml      # raid-expander 服务 + 可选 selftest profile
 └── volumes/                # 持久卷（compose 绑定挂载；运行后产生 disk1..4/state）
     ├── disk1/ disk2/ disk3/ disk4/
-    └── state/              # migration_state.json、crash_arm.json
+    └── state/              # migration_state.json、crash_arm.json、change_journal.jsonl
 ```
 
 运行后实物文件名：
@@ -61,6 +66,8 @@
 - 旧块：`disk{1,2}/old/s{条带}_d{角色}.bin`、`disk4/old/s{条带}_p.bin`
 - 新块：`disk{1,2,3}/t{条带}_d{角色}.bin`、`disk4/t{条带}_p.bin`
 - 迁移检查点：`volumes/state/migration_state.json`（逐块 `copied[6]` + 组状态）
+- 增量变更流水：`volumes/state/change_journal.jsonl`（追加式，逐条 fsync；
+  首行为 `journal_header`，含流水 ID，标记里的 ID 就来自它）
 
 ---
 
@@ -120,6 +127,7 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
 |---|---|
 | `GET /` | 总览页：状态、块面板、迁移、断电武装、盘上 XOR 核对、四盘文件清单 |
 | `GET /blocks/<n>` | 块详情：文本/hex、当前物理映射、该条带校验块 hex 与重算值 |
+| `GET /backup?marker=...` | 增量备份查询页（标记留空=首次查询）；结果含块面板与“本轮新标记” |
 | `POST /web/blocks/write` | 表单写入（字段 `block`,`data`） |
 | `POST /web/migrate/step` | 表单执行下一迁移步（字段 `group` 可空/A/B） |
 | `POST /web/crash/arm` / `/web/crash/disarm` / `/web/admin/halt` | 断电演练表单 |
@@ -127,6 +135,7 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
 | `GET /api/status` | 几何、组状态、逐块复制位、是否开放新块、断电武装 |
 | `GET /api/blocks/<n>` | 读块：`text`/`hex`/`all_zero`/物理位置 |
 | `POST /api/blocks/<n>/write` | 写块：JSON `{"data":"文本"}` 或 `{"hex":"..."}`（自动补零到 4096） |
+| `GET /api/backup/changes?marker=...` | 增量备份查询：省略 `marker` = 首次查询全部可读块；返回 `blocks`（每块一次）、`changes`（首次出现的流水事件）与同一时点的 `marker`；非法标记返回 400 |
 | `POST /api/migrate/step` | 迁移一步：JSON `{"group":"A"}`（可空=下一个未完成组） |
 | `POST /api/migrate/pause` | 确定性演示：`{"after":2}`，复制第 2 块后把迁移线程挂在中途 |
 | `POST /api/migrate/resume` | 释放暂停栅栏，迁移继续（120s 安全超时自动释放） |
@@ -144,6 +153,12 @@ curl -s -X POST localhost:5000/api/blocks/3/write \
 curl -s localhost:5000/api/blocks/3
 curl -s -X POST localhost:5000/api/migrate/step -H 'Content-Type: application/json' -d '{}'
 curl -s localhost:5000/api/verify | python3 -m json.tool
+
+# 增量备份：首次查询拿标记 → 之后带标记查询变化块
+curl -s 'localhost:5000/api/backup/changes'
+# {"ok":true,"first_query":true,"marker":"v1:6a6c285ef287:0","blocks":[0..11],...}
+curl -s 'localhost:5000/api/backup/changes?marker=v1:6a6c285ef287:0'
+# {"ok":true,"marker":"v1:6a6c285ef287:2","blocks":[2,5],"changes":[...],...}
 ```
 
 ---
@@ -170,6 +185,24 @@ curl -s localhost:5000/api/verify | python3 -m json.tool
    所以重启后不会反复在同一点“断电”；也提供 disarm。
 9. **网页核对只读盘上实物**：`/api/verify` 不使用任何内存缓存，直接从
    disk1..4 读数据块与校验块，重算 XOR 后逐字节比较，并给 SHA-256/hex。
+10. **增量备份变更清单**（`state/change_journal.jsonl` + 内存索引）：
+    - 只记两类事件：`write` = 经 `write_block()` 成功确认（数据与 XOR 均已 fsync）
+      的逻辑块写入，**写回原值同样记**；`open` = 6 个新块 12–17 首次开放。
+      迁移的复制、最终对账、校验重算、旧块回收都不经过记账点，所以**扩容搬块不记**。
+    - 标记格式 `v1:<12位流水ID>:<序号>`。流水 ID 首次创建时随机生成并写入
+      `journal_header` 行；序号是该流水内单调递增的事件号。ID 不匹配或序号超过
+      流水尾都判为非法标记（HTTP 400），避免把别的阵列/伪造标记当成本阵列的快照。
+    - 查询在流水锁内一次性取 `snapshot_seq` 与记录切片，返回清单与新标记
+      **严格同一时点**；`prev_seq < seq <= snapshot_seq` 的事件才计入，因此
+      上一轮已列出的块不会重复出现，查询返回后新发生的写入只会被下一轮标记看到。
+      `write` 在返回“成功”之前就 fsync 落盘，故不会出现“写成功但任何标记都查不到”。
+    - 每块只列一次（同一块多条 write 取首次出现的事件）；`open` 事件一次覆盖 6 个
+      新块。首次查询（无标记）返回全部当前可读块（12 或 18 个），不虚构 changes。
+    - 查询只遍历内存流水（启动时一次性载入 JSONL），**不读任何盘块**（自测用插桩
+      统计 `_read_block_file` 调用数 = 0）。重启后重放同一流水，旧标记照常可用。
+    - 追加写崩溃安全：每条一行 + fsync；启动时跳过坏尾行并截断到最后一个完整换行，
+      防止半行与下一次追加粘连；若“开放状态已落盘、open 流水未写”的窗口断电，
+      启动 `_recover` 会补记 open。
 
 ---
 
@@ -187,7 +220,7 @@ curl -s localhost:5000/api/verify | python3 -m json.tool
 PYTHONPATH=/tmp/pydeps python3 selftest.py
 ```
 
-最近版本：**107 项断言全部 PASS，0 FAIL，耗时约 10 秒**（另连续复跑无抖动）。覆盖五个场景：
+最近版本：**147 项断言全部 PASS，0 FAIL，耗时约 20 秒**（另连续复跑无抖动）。覆盖七个场景：
 
 - **场景0 确定性暂停栅栏**：`/api/migrate/pause {"after":2}` 让 A 组迁移真的挂在
   `2/6`；此时 B 组块 9 写入成功且不阻塞，改写已复制的块 0 也在恢复后完整保留；
@@ -218,12 +251,24 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
   数据与 XOR 全对。
 - 另外用一次性脚本实测了 `new_data_before_parity` 断电点：退出码 42、校验尚未生成，
   重启后 12 块全在，续迁跳过全部 6 块（复制阶段已完成）直接对账切换，校验正确。
+- **场景5 增量备份标记（主验收之一）**：首次查询返回 0..11 与合法标记；块 0 连写两次
+  相同值 + 块 3 一次，带旧标记查询得到 `blocks=[0,3]`、`changes` 只含每块首次事件；
+  用新标记立刻再查为空且标记不变；纯读取不产生记录；旧标记可重复查询。
+  A 组扩容搬 6 块后清单为空（**搬块不记**）；B 组迁移进行中写块 7，完成后清单恰为
+  `[7,12..17]`，不含仅被搬动的 6/8/9/10/11，6 个新块共用同一条 `open` 流水；
+  重启后旧标记仍查到重启前已确认写入的块 10，重启后新写入也能被重启前的标记查到；
+  非法/越界/过期流水 ID 标记均 400；`GET /backup` 页面渲染正常、可点开读块。
+- **场景6 查询不扫盘块**：进程内对 `_read_block_file` 插桩，变化查询与空结果查询
+  读数均为 0；重新实例化后旧标记重放一致；人为写入半行尾记录后重启，半行被丢弃且
+  后续追加可正常解析；模拟“开放状态已落盘、open 流水未写”后重启，补记 12..17。
+- **场景7 写入/查询高频交错（4 秒，实测约 340 次成功写入 / 约 2380 次查询，0 错误）**：
+  链式推进标记，所有成功写入的块都能在某个标记区间内出现，终态清单清空且标记可继续用。
 
 结尾输出：
 
 ```
 ================================================================
-结果：107 通过，0 失败
+结果：147 通过，0 失败
 全部自测通过 ✅
 ```
 
@@ -239,7 +284,11 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
   首页出现“✅ 扩容完成 / 🔓 已开放读写 / 所有在线条带校验正确”，
   块 13 读回 `all_zero=true, layout=new, stripe=4`；
 - `python app/server.py`（非 `-m` 方式）同样可启动；
-- `vm_load.py` 实测连续 5 轮写读一致并正确显示 `old/s3` 映射。
+- `vm_load.py` 实测连续 5 轮写读一致并正确显示 `old/s3` 映射；
+- 增量备份 HTTP 冒烟（真实起服务 + curl）：首次查询 `blocks=0..11`，
+  表单写入块 2 后 API 写块 5 两次；带标记查询 `blocks=[2,5]`、`changes=[(2,1),(5,2)]`；
+  A 组迁移后带新标记查询为空；B 组迁移+开放后查询 `blocks=[12..17]`（同一 `open` 序号）；
+  重启后带最初标记查询到 `[2,5,12..17]`；非法标记 400；首页与 `/backup` 页面 200。
 
 ---
 
@@ -267,3 +316,13 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
    样式/交互建议交付前在浏览器里再点一遍。
 7. **监控指标较基础**：目前只有 JSON 状态与网页清单，未接 Prometheus/告警；
    迁移耗时、字节数、校验不一致事件等可进一步埋点。
+8. **增量变更流水是演练级实现**：
+   - 流水**只增不减**，没有压实/截断/归档（长时间运行会持续增长；查询仍是内存 O(n)
+     过滤，规模大时应加序号索引或分段文件）。
+   - 标记只捕获两类事件（成功数据写入、新块开放）；**非 API 途径改盘**（例如
+     在宿主机直接改 `volumes/` 里的块文件）不会进清单；也不覆盖迁移本身带来的
+     块“物理位置”变化——这是有意为之（“扩容搬块不记”）。
+   - 流水文件与块文件在同一个 `state` 绑定卷上，`journal_header` 的流水 ID 靠
+     它区分阵列；删除 `state/change_journal.jsonl` 等于换了一个新流水，旧标记会
+     被判为 400（需要重新做首次查询）。没有跨进程协调，仍要求单进程多线程部署。
+

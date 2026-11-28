@@ -22,12 +22,15 @@ RAID 扩容演练 —— 存储与迁移引擎（与 Web 框架无关）。
 from __future__ import annotations
 
 import hmac
+import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -62,6 +65,12 @@ NEW_ZERO_STRIPES = [4, 5]
 CRASH_POINTS = ("after_block", "new_data_before_parity",
                 "after_parity_before_commit", "after_commit_before_reclaim")
 
+# 增量备份变更流水：只记录“经 API 成功确认的数据写入”和“新块开放”两类事件。
+# 迁移复制/对账/回收都不经过这里，因此扩容搬块不会出现在变更清单里。
+JOURNAL_FILENAME = "change_journal.jsonl"
+MARKER_PREFIX = "v1:"
+MARKER_RE = re.compile(r"^v1:([0-9a-f]{12}):(\d+)$")
+
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -89,6 +98,10 @@ class PayloadTooLarge(RaidError):
 
 class MigrationBusy(RaidError):
     http_status = 409
+
+
+class InvalidMarker(RaidError):
+    """增量备份标记格式错误，或不是本阵列当前流水中的有效标记。"""
 
 
 # ---------------------------------------------------------------------------
@@ -197,9 +210,19 @@ class RaidStore:
         self.state_dir = self.root / "state"
         self.state_path = self.state_dir / "migration_state.json"
         self.arm_path = self.state_dir / "crash_arm.json"
+        self.journal_path = self.state_dir / JOURNAL_FILENAME
 
         self._state_lock = threading.RLock()
         self._step_lock = threading.Lock()
+        # 增量变更流水：内存索引 + 追加式 JSONL 持久化。查询只读内存，不扫盘块。
+        # 用 RLock：开放新块时要在同一临界区里先落“已开放”状态、再追 open 事件，
+        # 让查询永远看到一致的一刻。
+        self._journal_lock = threading.RLock()
+        self._journal: List[Dict[str, Any]] = []
+        self._journal_seq = 0
+        self._journal_uid = uuid.uuid4().hex[:12]
+        self._open_recorded = False
+        self._open_seq: Optional[int] = None
         self._stripe_locks: Dict[Tuple[str, int], threading.Lock] = {}
         self._stripe_locks_guard = threading.Lock()
         self._group_rw: Dict[str, ReadWriteLock] = {
@@ -280,6 +303,7 @@ class RaidStore:
 
         self._cleanup_temp_files()
         self._load_crash_arm()
+        self._load_journal()
 
         if self.state_path.exists():
             with open(self.state_path, "r", encoding="utf-8") as f:
@@ -356,6 +380,8 @@ class RaidStore:
         if changed:
             with self._state_lock:
                 self._save_state()
+        # 启动后补记 open 事件（例如上次恰在“开放状态已落盘、流水未写”的窗口断电）
+        self._sync_open_record()
 
     def _provision_zero_blocks(self) -> None:
         """创建 t4/t5：6 个全零新块 + 全零异或校验。"""
@@ -368,6 +394,209 @@ class RaidStore:
             pp = self.new_parity_path(t)
             if not pp.exists():
                 atomic_write(pp, zero)
+
+    # ---------------- 增量备份变更流水 ----------------
+    #
+    # 只记两类事件：
+    #   write  —— 经 write_block() 成功确认（数据+XOR 已 fsync）的逻辑块写入，
+    #             写回原值同样记一条；
+    #   open   —— 6 个新块 12..17 首次开放读写。
+    # 迁移的复制、最终对账、重算校验、旧块回收都不经过这里，所以“扩容搬块不记”。
+    #
+    # 持久化是追加式 JSONL，每条 append 后 fsync；标记 = v1:<流水uid>:<序号>。
+    # 查询只读内存流水（初始化时一次性载入），不扫任何盘块。
+
+    def _journal_append_line(self, obj: Dict[str, Any]) -> None:
+        """在 _journal_lock 内追加一行并 fsync（调用方负责加锁与 seq 赋值）。"""
+        line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        created = not self.journal_path.exists()
+        with open(self.journal_path, "ab") as f:
+            f.write(line.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        if created:
+            fsync_dir(self.state_dir)
+
+    def _load_journal(self) -> None:
+        """启动时载入变更流水；跳过崩溃留下的半行/坏行。"""
+        uid: Optional[str] = None
+        records: List[Dict[str, Any]] = []
+        trailing_partial = False
+        if self.journal_path.exists():
+            try:
+                raw = self.journal_path.read_bytes()
+            except OSError:
+                raw = b""
+            trailing_partial = bool(raw) and not raw.endswith(b"\n")
+            for line in raw.split(b"\n"):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue  # 只可能是断电时写到一半的尾行
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("kind") == "journal_header":
+                    u = rec.get("uid")
+                    if isinstance(u, str) and re.fullmatch(r"[0-9a-f]{12}", u):
+                        uid = u
+                    continue
+                seq = rec.get("seq")
+                if isinstance(seq, int) and seq > 0:
+                    records.append(rec)
+            if trailing_partial:
+                # 半行若原样保留，下一次 append 会与它粘连成一条坏行，
+                # 连累后面的新记录；这里直接截到最后一个完整换行。
+                cut = raw.rfind(b"\n") + 1
+                try:
+                    with open(self.journal_path, "r+b") as f:
+                        f.truncate(cut)
+                        f.flush()
+                        os.fsync(f.fileno())
+                except OSError:
+                    pass
+        if uid is None:
+            uid = uuid.uuid4().hex[:12]
+            self._journal_append_line({
+                "kind": "journal_header", "uid": uid,
+                "created_at": _utc_now(),
+            })
+        records.sort(key=lambda r: r["seq"])
+        # 同序号重复（理论上不会出现）保留先出现者
+        dedup: List[Dict[str, Any]] = []
+        seen = set()
+        for rec in records:
+            if rec["seq"] in seen:
+                continue
+            seen.add(rec["seq"])
+            dedup.append(rec)
+        self._journal = dedup
+        self._journal_seq = dedup[-1]["seq"] if dedup else 0
+        self._journal_uid = uid
+        self._open_recorded = any(r.get("kind") == "open" for r in dedup)
+        self._open_seq = next(
+            (r["seq"] for r in dedup if r.get("kind") == "open"), None)
+
+    def _append_change(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        with self._journal_lock:
+            self._journal_seq += 1
+            rec = {"seq": self._journal_seq, "ts": _utc_now(), **record}
+            self._journal_append_line(rec)
+            self._journal.append(rec)
+            return dict(rec)
+
+    def _record_write(self, n: int, padded: bytes, payload_len: int) -> None:
+        """在已确认写入返回前调用：写流水并 fsync。"""
+        self._append_change({
+            "kind": "write",
+            "block": n,
+            "bytes": payload_len,
+            "sha256": self._sha256(padded),
+        })
+
+    def _sync_open_record(self) -> None:
+        """新块已开放但流水里还没有 open 事件时补记（含崩溃在两步之间的情况）。"""
+        with self._state_lock:
+            unlocked = bool(self.state.get("new_blocks_unlocked"))
+        if not unlocked:
+            return
+        with self._journal_lock:
+            self._sync_open_record_locked()
+
+    @staticmethod
+    def _make_marker(uid: str, seq: int) -> str:
+        return f"{MARKER_PREFIX}{uid}:{seq}"
+
+    def _parse_marker(self, marker: str) -> int:
+        text = (marker or "").strip()
+        m = MARKER_RE.fullmatch(text)
+        if not m:
+            raise InvalidMarker(
+                "标记格式应为 v1:<12位流水ID>:<序号>，或留空做首次查询")
+        uid, seq_text = m.group(1), m.group(2)
+        with self._journal_lock:
+            current_uid = self._journal_uid
+            head_seq = self._journal_seq
+        if uid != current_uid:
+            raise InvalidMarker("该标记不属于当前阵列的变更流水（流水ID不一致）")
+        seq = int(seq_text)
+        if seq > head_seq:
+            raise InvalidMarker(
+                f"标记序号 {seq} 超过当前流水尾 {head_seq}，不是本阵列已发出的标记")
+        return seq
+
+    def backup_changes(self, marker: Optional[str] = None) -> Dict[str, Any]:
+        """增量备份查询：返回自标记以来成功写入/新开放的逻辑块（每块只列一次）。
+
+        清单与新标记在同一个流水锁内取样，属于同一时点；查询不读盘块。
+        首次查询（marker 为空）返回全部可读块。
+        """
+        first = not (marker or "").strip()
+        prev_seq = 0 if first else self._parse_marker(marker or "")
+
+        with self._journal_lock:
+            snapshot_seq = self._journal_seq
+            uid = self._journal_uid
+            records = [dict(r) for r in self._journal
+                       if prev_seq < r["seq"] <= snapshot_seq]
+            # 可读集合也从同一流水快照推导：open 事件在快照内才算 12..17 已开放，
+            # 避免与清单/新标记之间出现时点缝隙。
+            open_seq = self._open_seq
+            unlocked = open_seq is not None and open_seq <= snapshot_seq
+
+        readable = list(range(INITIAL_BLOCKS + (NEW_BLOCK_COUNT if unlocked else 0)))
+        new_marker = self._make_marker(uid, snapshot_seq)
+
+        if first:
+            return {
+                "ok": True,
+                "first_query": True,
+                "previous_marker": None,
+                "marker": new_marker,
+                "snapshot_seq": snapshot_seq,
+                "blocks": readable,
+                "block_count": len(readable),
+                "changes": [],
+                "readable_blocks": readable,
+            }
+
+        # 每块只保留第一次使其进入清单的事件
+        picked: Dict[int, Dict[str, Any]] = {}
+        for rec in records:  # 已按 seq 升序
+            if rec.get("kind") == "write":
+                b = rec.get("block")
+                candidates = [b] if isinstance(b, int) else []
+            elif rec.get("kind") == "open":
+                candidates = [b for b in rec.get("blocks", [])
+                              if isinstance(b, int)]
+            else:
+                candidates = []
+            for b in candidates:
+                if b in picked:
+                    continue
+                picked[b] = {
+                    "block": b,
+                    "kind": rec.get("kind"),
+                    "seq": rec.get("seq"),
+                    "ts": rec.get("ts"),
+                }
+                if rec.get("kind") == "write":
+                    picked[b]["bytes"] = rec.get("bytes")
+                    picked[b]["sha256"] = rec.get("sha256")
+        changes = [picked[b] for b in sorted(picked)]
+        return {
+            "ok": True,
+            "first_query": False,
+            "previous_marker": marker,
+            "marker": new_marker,
+            "snapshot_seq": snapshot_seq,
+            "blocks": sorted(picked),
+            "block_count": len(picked),
+            "changes": changes,
+            "readable_blocks": readable,
+        }
+
 
     # ---------------- 崩溃注入 ----------------
 
@@ -556,6 +785,8 @@ class RaidStore:
                     ]
                     parity = xor_blocks(stripes, self.block_size)
                     atomic_write(self.new_parity_path(t), parity)
+                # 数据+XOR 均 fsync 后才记增量流水，记完才向调用方确认成功
+                self._record_write(n, data, len(payload))
                 return {"layout": "new", "stripe": t, "role": j,
                         "bytes": len(payload)}
 
@@ -568,6 +799,7 @@ class RaidStore:
                                            self.block_size)
                 parity = xor_blocks([d0, d1], self.block_size)
                 atomic_write(self.old_parity_path(s), parity)
+            self._record_write(n, data, len(payload))
             return {"layout": "old", "stripe": s, "role": role,
                     "bytes": len(payload)}
         finally:
@@ -757,20 +989,47 @@ class RaidStore:
                 self.state["groups"][g["id"]]["state"] == "done" for g in GROUPS)
             if not all_done or self.state.get("new_blocks_unlocked"):
                 return False
-        # 先备好 6 个全零新块和零校验，再开放
+        # 先备好 6 个全零新块和零校验，再在同一个流水锁临界区里
+        # “落开放状态 → 追 open 事件”：查询要么看到开放前的清单，
+        # 要么看到“已开放且 12..17 出现在清单中”，不会看到半截。
         self._provision_zero_blocks()
-        with self._state_lock:
-            self.state["new_blocks_unlocked"] = True
-            self.state["phase"] = "completed"
-            self.state["completed_at"] = _utc_now()
-            self._save_state()
+        with self._journal_lock:
+            with self._state_lock:
+                self.state["new_blocks_unlocked"] = True
+                self.state["phase"] = "completed"
+                self.state["completed_at"] = _utc_now()
+                self._save_state()
+            # 6 个新块开放这一刻写入增量流水（每个新块只列一次）
+            self._sync_open_record_locked()
         return True
+
+    def _sync_open_record_locked(self) -> None:
+        """调用方已持有 _journal_lock：若已开放而流水缺 open 事件则补写。"""
+        with self._state_lock:
+            unlocked = bool(self.state.get("new_blocks_unlocked"))
+        if not unlocked or self._open_recorded:
+            return
+        self._journal_seq += 1
+        rec = {
+            "seq": self._journal_seq,
+            "ts": _utc_now(),
+            "kind": "open",
+            "blocks": [INITIAL_BLOCKS + i for i in range(NEW_BLOCK_COUNT)],
+        }
+        self._journal_append_line(rec)
+        self._journal.append(rec)
+        self._open_recorded = True
+        self._open_seq = rec["seq"]
 
     # ---------------- 状态 / 核对 / 磁盘清单 ----------------
 
     def status(self) -> Dict[str, Any]:
         with self._state_lock:
             state = json.loads(json.dumps(self.state))  # 深拷贝
+        with self._journal_lock:
+            journal_seq = self._journal_seq
+            journal_marker = self._make_marker(self._journal_uid, journal_seq)
+            journal_events = len(self._journal)
         groups = []
         done_groups = 0
         copied_total = 0
@@ -808,6 +1067,12 @@ class RaidStore:
             "paused": bool(self.paused),
             "pause_after": self._pause_after,
             "data_root": str(self.root),
+            "change_journal": {
+                "marker": journal_marker,
+                "seq": journal_seq,
+                "events": journal_events,
+                "path": str(self.journal_path),
+            },
         }
 
     def _file_info(self, path: Path) -> Dict[str, Any]:

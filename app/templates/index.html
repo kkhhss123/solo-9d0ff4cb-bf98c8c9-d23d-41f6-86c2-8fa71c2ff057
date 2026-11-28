@@ -57,6 +57,12 @@
       {% endfor %}
     </div>
     <p class="hint">点击块号可查看内容、当前物理位置与校验块；写入会同时更新数据盘与 XOR 校验盘并 fsync。</p>
+
+    <h3>🗂 增量备份</h3>
+    <p class="hint">值班员填入上次保存的标记，即可列出此后成功写入或新开放的逻辑块（每块只列一次，可点开读块）。
+      首次查询给出全部可读块；清单与新标记取自同一时点。查询只读变更流水，不扫盘块。</p>
+    <p class="mono small">当前流水尾标记：{{ st.change_journal.marker }}（{{ st.change_journal.events }} 条事件）</p>
+    <p><a class="btn" href="{{ url_for('backup_page') }}">打开增量备份查询页 →</a></p>
   </div>
 
   <div class="panel">
