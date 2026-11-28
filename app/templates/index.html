@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% set st = status %}
+
+<section class="cards">
+  <div class="card">
+    <div class="card-k">阵列阶段</div>
+    <div class="card-v">
+      {% if st.phase == 'completed' %}✅ 扩容完成
+      {% elif st.phase == 'migrating' %}🔄 迁移中
+      {% else %}⏳ 待迁移{% endif %}
+    </div>
+    <div class="card-h">PID {{ st.pid }} · {{ st.data_root }}</div>
+  </div>
+  <div class="card">
+    <div class="card-k">迁移组进度（每步≤{{ st.max_blocks_per_step }}块）</div>
+    <div class="card-v">{{ st.done_groups }}/{{ st.group_count }} 组完成 · 已复制 {{ st.copied_total }}/12 块</div>
+    <div class="bar"><i style="width: {{ (st.copied_total / 12 * 100)|round }}%"></i></div>
+  </div>
+  <div class="card {{ 'ok' if st.new_blocks_unlocked else 'warn' }}">
+    <div class="card-k">6 个全零新块 12–17</div>
+    <div class="card-v">{% if st.new_blocks_unlocked %}🔓 已开放读写{% else %}🔒 迁完才开放{% endif %}</div>
+    <div class="card-h">逻辑块总数 {{ st.total_logical_blocks }}</div>
+  </div>
+  <div class="card {{ 'ok' if verify.ok else 'bad' }}">
+    <div class="card-k">盘上 XOR 校验总览</div>
+    <div class="card-v">{% if verify.ok %}✅ 所有在线条带校验正确{% else %}❌ 存在校验不一致{% endif %}</div>
+    <div class="card-h">核对时间 {{ verify.checked_at }}</div>
+  </div>
+</section>
+
+<section class="grid2">
+
+  <div class="panel">
+    <h2>① 按块号读写</h2>
+    <form class="row" method="post" action="{{ url_for('web_write') }}">
+      <label>块号
+        <input type="number" name="block" min="0" max="17" value="0" required>
+      </label>
+      <label class="grow">写入文本（UTF-8，最长 {{ block_size }} 字节，自动补零）
+        <input type="text" name="data" placeholder="例如：confirmed-write-42" maxlength="{{ block_size }}">
+      </label>
+      <button type="submit">写入（确认后返回）</button>
+    </form>
+
+    <h3>逻辑块面板</h3>
+    <div class="blocks">
+      {% for n in range(0, 18) %}
+        {% set locked = n >= 12 and not st.new_blocks_unlocked %}
+        <a class="blk {{ 'locked' if locked else '' }}"
+           href="{{ url_for('block_detail', n=n) }}"
+           title="{{ '未开放的新块' if locked else '查看块 ' ~ n }}">
+          <b>{{ n }}</b>
+          <span>{% if locked %}🔒{% elif n < 12 %}旧/新映射{% else %}零块{% endif %}</span>
+        </a>
+      {% endfor %}
+    </div>
+    <p class="hint">点击块号可查看内容、当前物理位置与校验块；写入会同时更新数据盘与 XOR 校验盘并 fsync。</p>
+  </div>
+
+  <div class="panel">
+    <h2>② 条带扩容迁移（2+P → 3+P）</h2>
+    <table class="tbl">
+      <thead><tr><th>组</th><th>逻辑块</th><th>旧条带</th><th>新条带</th><th>状态</th><th>复制进度</th></tr></thead>
+      <tbody>
+      {% for g in st.groups %}
+        <tr>
+          <td><b>{{ g.id }}</b></td>
+          <td class="mono">{{ g.blocks|join(',') }}</td>
+          <td class="mono">s{{ g.old_stripes|join(',s') }} (2+1)</td>
+          <td class="mono">t{{ g.new_stripes|join(',t') }} (3+1)</td>
+          <td><span class="badge state-{{ g.state }}">
+            {% if g.state == 'pending' %}待迁
+            {% elif g.state == 'copying' %}复制中 {{ g.copied_count }}/6
+            {% elif g.state == 'committed' %}已切换/待回收
+            {% else %}完成并回收{% endif %}
+          </span></td>
+          <td>
+            {% for c in g.copied %}<i class="dot {{ 'on' if c else '' }}"></i>{% endfor %}
+            {{ g.copied_count }}/6
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <form class="row" method="post" action="{{ url_for('web_migrate_step') }}">
+      <button type="submit" name="group" value="">▶ 执行下一迁移步（≤6块）</button>
+      <button type="submit" name="group" value="A" class="ghost">只迁 A 组(0–5)</button>
+      <button type="submit" name="group" value="B" class="ghost">只迁 B 组(6–11)</button>
+    </form>
+    <p class="hint">每步整组 6 块：逐块落盘检查点 → 组锁内最终对账 → 重算新 XOR → 原子切换 → 删除本组旧块。迁移 A 时 B 组可照常读写。</p>
+
+    <form class="row" method="post" action="{{ url_for('web_migrate_pause') }}">
+      <label>确定性演示：复制第
+        <input type="number" name="after" min="1" max="6" value="2" style="width:5rem">
+        块后暂停迁移
+      </label>
+      <button type="submit" class="ghost">⏸ 武装暂停点</button>
+    </form>
+    <form class="row" method="post" action="{{ url_for('web_migrate_resume') }}">
+      <button type="submit" class="ghost">▶ 释放暂停、继续迁移</button>
+      {% if st.paused %}<span class="badge state-copying">迁移线程正挂起在第 {{ st.pause_after }} 块后 —— 现在去写其他块！</span>{% endif %}
+    </form>
+
+    <h3>💥 模拟断电</h3>
+    <form class="row" method="post" action="{{ url_for('web_arm_crash') }}">
+      <label>断电点
+        <select name="point">
+          <option value="after_block">每块检查点后（指定第 n 块后）</option>
+          <option value="new_data_before_parity">新数据写齐、新校验未写</option>
+          <option value="after_parity_before_commit">新校验已写、切换提交前</option>
+          <option value="after_commit_before_reclaim">切换已提交、旧块回收前</option>
+        </select>
+      </label>
+      <label>n=<input type="number" name="n" min="1" max="6" value="3" style="width:5rem"></label>
+      <button type="submit" class="warnbtn">武装一次性断电点</button>
+    </form>
+    <form class="row" method="post" action="{{ url_for('web_disarm') }}">
+      <button class="ghost">解除武装</button>
+      {% if st.crash_arm %}<span class="badge bad">已武装：{{ st.crash_arm.point }} {{ st.crash_arm.n or '' }}</span>{% endif %}
+    </form>
+    <form class="row" method="post" action="{{ url_for('web_halt') }}"
+          onsubmit="return confirm('立即硬杀服务进程（模拟直接拔电）？容器 restart 策略或手动重启后恢复。');">
+      <button class="danger">⚡ 立即切断电源（os._exit）</button>
+    </form>
+    <p class="hint">武装后执行对应迁移步，进程会在新条带写齐前以状态码 42 硬退出；重新启动后可读回已确认写入，并从检查点续迁。</p>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>③ 盘上校验块核对（直接读四个持久目录重算 XOR）
+    <a class="ghost btn" href="{{ url_for('index') }}">🔄 重新核对</a>
+  </h2>
+  <table class="tbl">
+    <thead><tr>
+      <th>结果</th><th>布局</th><th>条带</th><th>逻辑块</th>
+      <th>数据文件（盘/角色）</th><th>盘上校验文件</th>
+      <th>校验块 SHA-256 / 前16字节</th><th>文件齐全</th>
+    </tr></thead>
+    <tbody>
+    {% for c in verify.stripes %}
+      <tr class="{{ 'rowok' if c.ok else 'rowbad' }}">
+        <td>{% if c.ok %}✅ 一致{% else %}❌ 不一致{% endif %}</td>
+        <td>{{ '旧 2+1' if c.layout == 'old' else '新 3+1' }} #{{ c.stripe }}</td>
+        <td class="mono">{{ c.stripe }}</td>
+        <td class="mono">{{ c.logical_blocks|join(', ') }}</td>
+        <td class="mono small">
+          {% for f in c.data_files %}
+            <div class="{{ '' if f.exists and f.size_ok else 'missing' }}">
+              {{ f.relative_path }} ({{ f.size if f.size is not none else '缺失' }}B)
+            </div>
+          {% endfor %}
+        </td>
+        <td class="mono small {{ '' if c.parity_file.exists and c.parity_file.size_ok else 'missing' }}">
+          {{ c.parity_file.relative_path }}<br>({{ c.parity_file.size if c.parity_file.size is not none else '缺失' }}B)
+        </td>
+        <td class="mono small">
+          {{ c.parity_sha256[:16] }}…<br>{{ c.parity_hex_head[:32] }}…
+          <br><a href="{{ url_for('api_parity', layout=c.layout, stripe=c.stripe) }}" target="_blank">查看完整校验块 hex/比对</a>
+        </td>
+        <td>{{ '✅' if c.all_files_present else '⚠️' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>④ 持久目录实物清单（可看到旧块回收 / 新零块创建）</h2>
+  <div class="disks">
+    {% for d in disks.disks %}
+    <div class="disk">
+      <h3>disk{{ d.index }} · {{ d.role }}</h3>
+      <div class="hint mono small">{{ d.path }} · {{ d.file_count }} 个文件</div>
+      <ul class="filelist">
+        {% for f in d.files %}
+        <li class="mono small">{{ f.relative_path }} <span class="muted">{{ f.size }}B</span></li>
+        {% else %}<li class="muted small">（空目录）</li>{% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+{% endblock %}

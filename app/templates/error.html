@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}出错了 · RAID 扩容演练{% endblock %}
+{% block content %}
+<section class="panel">
+  <h2>⚠️ 请求未完成（HTTP {{ code }}）</h2>
+  <div class="flash badflash">{{ message }}</div>
+  <p><a class="btn" href="{{ url_for('index') }}">← 返回总览</a></p>
+</section>
+{% endblock %}

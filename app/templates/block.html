@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}逻辑块 {{ n }} · RAID 扩容演练{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('index') }}">← 返回总览</a></p>
+
+<section class="panel">
+  <h2>逻辑块 #{{ n }}</h2>
+
+  {% if locked_new %}
+    <div class="flash warnflash">🔒 这是扩容后的新块（12–17），全部条带迁移完成后才开放；当前拒绝读写。</div>
+  {% else %}
+  <div class="grid2">
+    <div>
+      <h3>读取内容（去尾部零后按 UTF-8 显示）</h3>
+      <pre class="dataview">{{ text if text != '' else '（全零 / 空）' }}</pre>
+      <h3>完整 hex（{{ block_size }} 字节）</h3>
+      <details><summary>展开</summary><pre class="hexview">{{ hex_view }}</pre></details>
+
+      <h3>写入新内容</h3>
+      <form method="post" action="{{ url_for('web_write') }}" class="col">
+        <input type="hidden" name="block" value="{{ n }}">
+        <textarea name="data" rows="3" maxlength="{{ block_size }}"
+                  placeholder="写入文本，UTF-8 最长 {{ block_size }} 字节"></textarea>
+        <button type="submit">确认写入（数据+XOR 校验落盘后返回）</button>
+      </form>
+    </div>
+
+    <div>
+      <h3>当前物理映射</h3>
+      <table class="tbl">
+        <tr><th>布局</th><td>{{ '新 3 数据 + XOR' if loc.layout == 'new' else '旧 2 数据 + XOR' }}</td></tr>
+        <tr><th>迁移组</th><td>{{ loc.group }}</td></tr>
+        <tr><th>条带号</th><td class="mono">{{ loc.stripe }}</td></tr>
+        <tr><th>盘内角色</th><td class="mono">d{{ loc.role }}</td></tr>
+        <tr><th>数据盘</th><td class="mono">{{ loc.data_disk }}</td></tr>
+        <tr><th>数据文件</th><td class="mono small">{{ loc.data_path }}</td></tr>
+        <tr><th>校验盘/文件</th><td class="mono small">{{ loc.parity_disk }} · {{ loc.parity_path }}</td></tr>
+      </table>
+
+      <h3>该条带校验块（实时读盘重算）</h3>
+      <p>
+        {% if parity.match %}<span class="badge ok">✅ XOR 一致</span>
+        {% else %}<span class="badge bad">❌ 不一致</span>{% endif %}
+        SHA-256 <span class="mono small">{{ parity.sha256 }}</span>
+      </p>
+      <details><summary>盘上校验块完整 hex</summary>
+        <pre class="hexview">{{ parity.parity_hex }}</pre>
+      </details>
+      <details><summary>按数据盘重算的期望 hex</summary>
+        <pre class="hexview">{{ parity.expected_hex }}</pre>
+      </details>
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

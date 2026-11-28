@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地直接运行产生的数据
+data-demo/
+
+# Docker Compose 持久卷内容（保留目录占位）
+volumes/disk1/*
+volumes/disk2/*
+volumes/disk3/*
+volumes/disk4/*
+volumes/state/*
+!volumes/**/.gitkeep
+
+# 自测/日志
+*.log

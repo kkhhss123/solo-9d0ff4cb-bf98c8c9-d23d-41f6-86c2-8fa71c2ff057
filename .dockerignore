@@ -1,0 +1,14 @@
+.git
+.gitignore
+**/__pycache__/
+**/*.py[cod]
+*.egg-info/
+.pytest_cache/
+data-demo/
+volumes/disk1/
+volumes/disk2/
+volumes/disk3/
+volumes/disk4/
+volumes/state/
+*.log
+/tmp/

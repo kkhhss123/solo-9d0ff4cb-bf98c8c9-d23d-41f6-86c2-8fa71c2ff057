@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}RAID 扩容演练{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <h1>🧩 存储阵列扩容演练台 <span class="sub">2数据+XOR → 3数据+XOR，在线迁移 / 断电续迁</span></h1>
+  </div>
+</header>
+<main class="wrap">
+  {% if request.args.get('msg') %}
+  <div class="flash">{{ request.args.get('msg') }}</div>
+  {% endif %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="wrap foot">
+  四个持久目录 = disk1/disk2/disk3（数据盘）+ disk4（XOR 校验盘）·
+  定长块 {{ block_size|default(4096) }} 字节 · Flask + Docker Compose 演练
+</footer>
+</body>
+</html>

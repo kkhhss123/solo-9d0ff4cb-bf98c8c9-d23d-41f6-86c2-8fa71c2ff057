@@ -1,0 +1,34 @@
+services:
+  raid-expander:
+    build: .
+    image: raid-expansion-drill:latest
+    container_name: raid-expander
+    ports:
+      - "${HOST_PORT:-5000}:5000"
+    environment:
+      DATA_ROOT: /data
+      PORT: "5000"
+      # 每搬一块后的停顿(毫秒)。想肉眼观察“迁移中写入”可调到 300~800
+      MIGRATE_DELAY_MS: "0"
+    volumes:
+      # 四个持久目录：三块数据盘 + 一块 XOR 校验盘
+      - ./volumes/disk1:/data/disk1
+      - ./volumes/disk2:/data/disk2
+      - ./volumes/disk3:/data/disk3
+      - ./volumes/disk4:/data/disk4
+      # 迁移检查点 / 断电武装标记（重启续迁靠它）
+      - ./volumes/state:/data/state
+    restart: unless-stopped # 模拟断电后重新来电：容器自动拉起并恢复
+    init: true
+
+  # 可选：容器内跑交付自测
+  #   docker compose --profile test run --rm selftest
+  selftest:
+    build: .
+    image: raid-expansion-drill:latest
+    profiles: ["test"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "selftest.py"]
+    restart: "no"
+    init: true
